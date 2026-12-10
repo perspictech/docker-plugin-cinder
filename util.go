@@ -18,6 +18,9 @@ const (
 	// wait inside one request shares this deadline so the plugin finishes, or
 	// fails, before Docker stops listening.
 	operationTimeout = 110 * time.Second
+	// Docker gives up on VolumeDriver.Unmount after 1 minute. Unmount waits
+	// for its detach to finish within this time.
+	unmountTimeout = 50 * time.Second
 	// How long to wait for the block device of a volume that is already
 	// attached to this machine before attaching it again.
 	existingDeviceTimeout = 15 * time.Second

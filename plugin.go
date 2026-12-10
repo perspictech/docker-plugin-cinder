@@ -423,10 +423,13 @@ func (d plugin) Unmount(r *volume.UnmountRequest) error {
 	logger.Infof("Unmounting volume '%s' ...", r.Name)
 	logger.Debugf("Unmount: %+v", r)
 
-	ctx := context.TODO()
-
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+
+	// Started after taking the lock: the container is gone either way, so the
+	// detach must not be cut short by time spent waiting for other requests.
+	ctx, cancel := context.WithTimeout(context.Background(), unmountTimeout)
+	defer cancel()
 
 	path := filepath.Join(d.config.MountDir, r.Name)
 
@@ -449,13 +452,21 @@ func (d plugin) Unmount(r *volume.UnmountRequest) error {
 	vol, err := d.getByName(r.Name)
 	if err != nil {
 		logger.WithError(err).Error("Error retriving volume")
-	} else {
-		// Only detach from this machine. If another machine has taken over
-		// the volume meanwhile, it must keep it.
-		_, err = d.detachVolume(ctx, vol, d.config.MachineID)
-		if err != nil {
-			logger.WithError(err).Error("Error detaching volume")
-		}
+		return nil
+	}
+
+	// Only detach from this machine. If another machine has taken over the
+	// volume meanwhile, it must keep it.
+	if !d.attachedTo(vol, d.config.MachineID) {
+		logger.Debug("Volume is not attached to this machine, nothing to detach")
+		return nil
+	}
+
+	// Wait for the detach while holding the lock. Otherwise a Mount right
+	// after this one still sees the volume attached here, reuses the
+	// attachment, and loses the disk once the detach goes through.
+	if _, err := d.detachAndWait(ctx, vol, d.config.MachineID, logger); err != nil {
+		logger.WithError(err).Error("Error detaching volume")
 	}
 
 	return nil
@@ -568,9 +579,9 @@ func (d plugin) detachAndWait(ctx context.Context, vol *volumes.Volume, serverID
 
 		if err := sleep(ctx); err != nil {
 			if detachErr != nil {
-				return nil, fmt.Errorf("volume not detached within %s (status '%s'), detach request failed: %w", operationTimeout, status, detachErr)
+				return nil, fmt.Errorf("volume not detached in time (status '%s'), detach request failed: %w", status, detachErr)
 			}
-			return nil, fmt.Errorf("volume not detached within %s (status '%s')", operationTimeout, status)
+			return nil, fmt.Errorf("volume not detached in time (status '%s')", status)
 		}
 	}
 }

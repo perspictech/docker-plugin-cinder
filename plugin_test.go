@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/docker/go-plugins-helpers/volume"
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
 	log "github.com/sirupsen/logrus"
@@ -35,6 +37,7 @@ func testPlugin(t *testing.T, handler http.HandlerFunc) plugin {
 		blockClient:   client,
 		computeClient: client,
 		config:        &tConfig{MachineID: testServer},
+		mutex:         &sync.Mutex{},
 	}
 }
 
@@ -149,5 +152,77 @@ func TestAttachedTo(t *testing.T) {
 	}
 	if p.attachedTo(vol, "3c515e39-68bb-47ad-9fb6-dc6dae4e7924") {
 		t.Error("attachment to this machine reported for another server")
+	}
+}
+
+// fakeAttachedVolume serves a volume attached to server until Nova receives
+// the detach. After that Cinder reports it available, while Nova keeps
+// listing the attachment for two more polls.
+func fakeAttachedVolume(t *testing.T, server string, deletes, novaGets *atomic.Int32) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// Gophercloud only decodes list pages served as JSON.
+		w.Header().Set("Content-Type", "application/json")
+
+		attachment := "/servers/" + server + "/os-volume_attachments/" + testVolume
+		detached := deletes.Load() > 0
+
+		switch {
+		case r.Method == http.MethodGet && (r.URL.Path == "/volumes/detail" || r.URL.Path == "/volumes/"+testVolume):
+			body := fmt.Sprintf(`{"id": %q, "name": "plugin-test", "status": "in-use", "attachments": [{"id": %q, "volume_id": %q, "server_id": %q}]}`, testVolume, testVolume, testVolume, server)
+			if detached {
+				body = fmt.Sprintf(`{"id": %q, "name": "plugin-test", "status": "available", "attachments": []}`, testVolume)
+			}
+			if r.URL.Path == "/volumes/detail" {
+				fmt.Fprintf(w, `{"volumes": [%s]}`, body)
+			} else {
+				fmt.Fprintf(w, `{"volume": %s}`, body)
+			}
+		case r.Method == http.MethodDelete && r.URL.Path == attachment:
+			deletes.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodGet && r.URL.Path == attachment:
+			if novaGets.Add(1) <= 2 {
+				fmt.Fprintf(w, `{"volumeAttachment": {"id": %q, "volumeId": %q, "serverId": %q}}`, testVolume, testVolume, server)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}
+}
+
+// Unmount must not return before its detach is done. Otherwise a Mount right
+// after it reuses an attachment that is about to disappear.
+func TestUnmountWaitsForDetach(t *testing.T) {
+	var deletes, novaGets atomic.Int32
+
+	p := testPlugin(t, fakeAttachedVolume(t, testServer, &deletes, &novaGets))
+	p.config.MountDir = t.TempDir()
+
+	if err := p.Unmount(&volume.UnmountRequest{Name: "plugin-test", ID: "c1"}); err != nil {
+		t.Fatalf("Unmount: %v", err)
+	}
+	if n := deletes.Load(); n != 1 {
+		t.Errorf("detach was requested %d times, want 1", n)
+	}
+	if n := novaGets.Load(); n != 3 {
+		t.Errorf("Unmount returned after %d Nova checks, want 3 (two still attached, then gone)", n)
+	}
+}
+
+// A volume another machine has taken over must stay attached there.
+func TestUnmountLeavesOtherMachinesAttachment(t *testing.T) {
+	var deletes, novaGets atomic.Int32
+
+	p := testPlugin(t, fakeAttachedVolume(t, "3c515e39-68bb-47ad-9fb6-dc6dae4e7924", &deletes, &novaGets))
+	p.config.MountDir = t.TempDir()
+
+	if err := p.Unmount(&volume.UnmountRequest{Name: "plugin-test", ID: "c1"}); err != nil {
+		t.Fatalf("Unmount: %v", err)
+	}
+	if n := deletes.Load(); n != 0 {
+		t.Errorf("detach was requested %d times, want 0", n)
 	}
 }
